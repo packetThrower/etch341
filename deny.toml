@@ -47,6 +47,13 @@ allow = [
 
 # Per-crate exceptions for license expressions that are valid for
 # the specific dep but not worth blessing globally.
+[[licenses.exceptions]]
+# xxhash-rust is BSL-1.0 (Boost: OSI-approved, FSF-free, GPL-
+# compatible). Transitive via notify -> gpui-component (GPUI Kit
+# 0.13); scoped here rather than added project-wide.
+crate = "xxhash-rust"
+allow = ["BSL-1.0"]
+
 # `unescaper` ships with the deprecated `GPL-3.0/MIT` SPDX
 # expression in its Cargo.toml. The slash form means "user picks
 # either"; the modern equivalent is `GPL-3.0-or-later OR MIT`.

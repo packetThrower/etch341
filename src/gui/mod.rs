@@ -321,7 +321,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             })
             .flatten()
             .unwrap_or_else(|| Bounds::centered(None, gpui::size(px(1200.0), px(800.0)), cx));
-        if let Err(err) = cx.open_window(
+        let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 // `TitleBar::title_bar_options()` provides
@@ -393,9 +393,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 view.read(cx).focus_handle.clone().focus(window, cx);
                 cx.new(|cx| Root::new(view, window, cx))
             },
-        ) {
-            eprintln!("etch341: failed to open window: {err}");
-        }
+        );
+        // `open_window` is async now; report a failure once it resolves.
+        cx.spawn(async move |_| {
+            if let Err(err) = opened.await {
+                eprintln!("etch341: failed to open window: {err}");
+            }
+        })
+        .detach();
     });
     Ok(())
 }
@@ -1127,7 +1132,7 @@ impl AppView {
                     }
                 },
             );
-            match opened {
+            cx.spawn(async move |cx| match opened.await {
                 Ok(handle) => {
                     app.update(cx, |this, _| this.log_window = Some(handle));
                 }
@@ -1140,7 +1145,8 @@ impl AppView {
                         cx.notify();
                     });
                 }
-            }
+            })
+            .detach();
         });
     }
 
@@ -1198,7 +1204,7 @@ impl AppView {
                     }
                 },
             );
-            match opened {
+            cx.spawn(async move |cx| match opened.await {
                 Ok(handle) => {
                     app.update(cx, |this, _| this.chip_db_window = Some(handle));
                 }
@@ -1208,7 +1214,8 @@ impl AppView {
                         cx.notify();
                     });
                 }
-            }
+            })
+            .detach();
         });
     }
 
@@ -1266,7 +1273,7 @@ impl AppView {
                     }
                 },
             );
-            match opened {
+            cx.spawn(async move |cx| match opened.await {
                 Ok(handle) => {
                     app.update(cx, |this, _| this.bios_diff_window = Some(handle));
                 }
@@ -1276,7 +1283,8 @@ impl AppView {
                         cx.notify();
                     });
                 }
-            }
+            })
+            .detach();
         });
     }
 
