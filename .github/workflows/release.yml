@@ -518,10 +518,21 @@ jobs:
           shared-key: release-${{ matrix.arch }}
           cache-on-failure: true
 
+      # Not taiki-e/install-action on Windows: its cargo-binstall fallback
+      # unpacks with `unzip`, which some Windows runners lack (PortFinder's
+      # v4.3.0-beta.2 / .3 failed on it, x64 and arm64, old and new action
+      # versions alike). PowerShell's Expand-Archive is always there.
+      - name: Install cargo-binstall
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-${{ matrix.triple }}.zip" -OutFile cargo-binstall.zip
+          Expand-Archive cargo-binstall.zip -DestinationPath "$env:USERPROFILE\.cargo\bin" -Force
+
       - name: Install cargo-packager
-        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
-        with:
-          tool: cargo-packager
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: cargo binstall -y --locked cargo-packager
 
       # cargo-wix replaces cargo-packager's `-f wix` MSI path. It
       # uses a system-installed WiX (installed in the next step)
@@ -532,9 +543,10 @@ jobs:
       # alphanumeric prerelease identifiers like `0.3.0-beta.1`.
       - name: Install cargo-wix
         if: ${{ !contains(env.EFFECTIVE_VERSION, '-') }}
-        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
-        with:
-          tool: cargo-wix
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: cargo binstall -y --locked cargo-wix
 
       # WiX 3.14 (currently a pre-GA build under chocolatey's
       # `--pre` gate) is the minimum that carries `-arch arm64`.
