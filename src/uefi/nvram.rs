@@ -42,22 +42,115 @@ const ATTR_HW_ERROR: u8 = 0x20;
 const ATTR_AUTH_WRITE: u8 = 0x40;
 const ATTR_VALID: u8 = 0x80;
 
+// Extended-header attribute bits (the byte at the start of the
+// trailing extended header).
+const EXT_CHECKSUM: u8 = 0x01;
+const EXT_AUTH_WRITE: u8 = 0x10;
+const EXT_TIME_BASED: u8 = 0x20;
+
+/// An entry's `next` field when it is the last in its chain.
+const NO_NEXT: u32 = 0xFF_FFFF;
+/// Chain hops followed before giving up (a corrupt store can loop).
+const MAX_HOPS: usize = 4096;
+
+/// One copy of a variable's current data, located in the image so an
+/// edit can be written back in place.
+#[derive(Debug, Clone)]
+pub struct VarCopy {
+    pub name: String,
+    /// Byte range of the variable's data in the image.
+    pub data: std::ops::Range<usize>,
+    /// Image offset of the NVAR extended-header checksum byte, which
+    /// keeps the entry's byte sum at zero and must follow any edit.
+    pub checksum: Option<usize>,
+    /// Inside another variable: AMI keeps its Setup defaults as an
+    /// NVAR store in the data of `StdDefaults` / `MfgDefaults`.
+    pub defaults: bool,
+    /// Authenticated variable: its data is signed, so it can't be edited.
+    pub authenticated: bool,
+}
+
 /// Parse every variable store in `image` — AMI NVAR and EDK2 `$VSS` —
-/// into `name → data`. First writer wins, so the primary store's live
-/// copy isn't overwritten by a backup or by `$VSS` on a mixed image.
+/// into `name → data`. The first copy wins (see [`copies`] for the
+/// order), so a live store isn't overridden by a backup or defaults.
 pub fn parse(image: &[u8]) -> HashMap<String, Vec<u8>> {
     let mut vars = HashMap::new();
-    for start in find_stores(image) {
-        parse_store(image, start, &mut vars);
+    for c in copies(image) {
+        vars.entry(c.name).or_insert_with(|| image[c.data].to_vec());
     }
-    parse_vss(image, &mut vars);
     vars
+}
+
+/// Every live copy of every variable: live NVAR stores in image order,
+/// then `$VSS`, then AMI defaults stores. For a chained NVAR variable
+/// the copy is the chain's last entry, which holds the current value.
+pub fn copies(image: &[u8]) -> Vec<VarCopy> {
+    let mut out = Vec::new();
+    for (start, defaults) in find_stores(image) {
+        parse_store(image, start, defaults, &mut out);
+    }
+    parse_vss(image, &mut out);
+    out.sort_by_key(|c| c.defaults); // stable: live copies first
+    out
+}
+
+/// The copies of `name` an edit should change: every live copy (the
+/// primary store and its backup), or, when the variable has none,
+/// its defaults copies — firmware with an empty store loads those.
+/// Only copies the size of the one [`parse`] shows are kept.
+// ponytail: same name + same size stands in for the variable's GUID,
+// which NVAR often stores as an index into the volume's GUID table;
+// resolve that table if two same-name, same-size variables turn up.
+pub fn edit_targets(image: &[u8], name: &str) -> Vec<VarCopy> {
+    let all: Vec<VarCopy> = copies(image)
+        .into_iter()
+        .filter(|c| c.name == name)
+        .collect();
+    let live = all.iter().any(|c| !c.defaults);
+    let chosen: Vec<VarCopy> = all.into_iter().filter(|c| !live || !c.defaults).collect();
+    let Some(len) = chosen.first().map(|c| c.data.len()) else {
+        return chosen;
+    };
+    chosen.into_iter().filter(|c| c.data.len() == len).collect()
+}
+
+/// Write `value` as `width` little-endian bytes at `offset` in the
+/// copy's data, and fix its checksum so the entry still validates.
+pub fn write(
+    image: &mut [u8],
+    c: &VarCopy,
+    offset: usize,
+    width: u8,
+    value: u64,
+) -> Result<(), String> {
+    if c.authenticated {
+        return Err(format!("{} is an authenticated (signed) variable", c.name));
+    }
+    let w = width as usize;
+    if w == 0 || w > 8 || offset + w > c.data.len() {
+        return Err(format!(
+            "{} has {} bytes; offset {offset} width {w} is outside it",
+            c.name,
+            c.data.len()
+        ));
+    }
+    let at = c.data.start + offset;
+    let new = value.to_le_bytes();
+    let mut delta = 0u8;
+    for (dst, &b) in image[at..at + w].iter_mut().zip(&new) {
+        delta = delta.wrapping_add(b).wrapping_sub(*dst);
+        *dst = b;
+    }
+    if let Some(ck) = c.checksum {
+        image[ck] = image[ck].wrapping_sub(delta);
+    }
+    Ok(())
 }
 
 /// Find and parse every healthy `$VSS` store: its variables are a
 /// contiguous run of `0x55AA` entries after the 16-byte header, ending
 /// at the first non-marker (erased 0xFF free space).
-fn parse_vss(image: &[u8], vars: &mut HashMap<String, Vec<u8>>) {
+fn parse_vss(image: &[u8], out: &mut Vec<VarCopy>) {
     let mut i = 0;
     while i + VSS_HDR <= image.len() {
         // A real store is formatted + healthy; the signature also occurs
@@ -75,7 +168,7 @@ fn parse_vss(image: &[u8], vars: &mut HashMap<String, Vec<u8>>) {
             } else {
                 image.len()
             };
-            parse_vss_vars(image, i + VSS_HDR, end, vars);
+            parse_vss_vars(image, i + VSS_HDR, end, out);
             i = end;
             continue;
         }
@@ -83,12 +176,13 @@ fn parse_vss(image: &[u8], vars: &mut HashMap<String, Vec<u8>>) {
     }
 }
 
-fn parse_vss_vars(image: &[u8], mut p: usize, end: usize, vars: &mut HashMap<String, Vec<u8>>) {
+fn parse_vss_vars(image: &[u8], mut p: usize, end: usize, out: &mut Vec<VarCopy>) {
     while p + VSS_VAR_HDR <= end {
         if u16::from_le_bytes([image[p], image[p + 1]]) != VSS_START_ID {
             break; // erased free space / end of the used region
         }
         let state = image[p + 2];
+        let attrs = u32::from_le_bytes([image[p + 4], image[p + 5], image[p + 6], image[p + 7]]);
         let name_size =
             u32::from_le_bytes([image[p + 8], image[p + 9], image[p + 10], image[p + 11]]) as usize;
         let data_size =
@@ -100,12 +194,18 @@ fn parse_vss_vars(image: &[u8], mut p: usize, end: usize, vars: &mut HashMap<Str
         if entry_end > end || name_size == 0 || name_size > 1024 {
             break; // malformed — stop rather than desync
         }
-        // Live copy only; keep the first (primary store wins).
+        // Live copy only (deleted / in-transition copies are skipped).
         if state == VSS_VAR_ADDED {
             let name = ucs2z(&image[name_off..data_off]);
             if !name.is_empty() {
-                vars.entry(name)
-                    .or_insert_with(|| image[data_off..entry_end].to_vec());
+                out.push(VarCopy {
+                    name,
+                    data: data_off..entry_end,
+                    checksum: None,
+                    defaults: false,
+                    // EFI_VARIABLE_(TIME_BASED_)AUTHENTICATED_WRITE_ACCESS
+                    authenticated: attrs & 0x30 != 0,
+                });
             }
         }
         p = (entry_end + 3) & !3; // 4-byte aligned
@@ -133,17 +233,23 @@ const MIN_RUN: usize = 8;
 /// Find store starts: offsets that begin a contiguous run of at least
 /// `MIN_RUN` NVAR entries. Skips past each accepted run so a stray
 /// `NVAR` byte *inside* a real store can't spawn a misaligned second
-/// store.
-fn find_stores(image: &[u8]) -> Vec<usize> {
+/// store. Returns `(start, defaults)`: a store that starts inside a
+/// shorter run — the `StdDefaults` / `MfgDefaults` variable wrapping
+/// it — is a defaults store.
+fn find_stores(image: &[u8]) -> Vec<(usize, bool)> {
     let mut starts = Vec::new();
+    let mut wrappers: Vec<std::ops::Range<usize>> = Vec::new();
     let mut i = 0;
     while i + HDR <= image.len() {
         if &image[i..i + 4] == SIG {
             let (count, end) = walk_extent(image, i);
             if count >= MIN_RUN {
-                starts.push(i);
+                starts.push((i, wrappers.iter().any(|w| w.contains(&i))));
                 i = end;
                 continue;
+            }
+            if count > 0 {
+                wrappers.push(i..end);
             }
         }
         i += 1;
@@ -156,47 +262,92 @@ fn find_stores(image: &[u8]) -> Vec<usize> {
 fn walk_extent(image: &[u8], start: usize) -> (usize, usize) {
     let mut off = start;
     let mut count = 0;
-    while off + HDR <= image.len() && &image[off..off + 4] == SIG {
-        let size = u16::from_le_bytes([image[off + 4], image[off + 5]]) as usize;
-        if size < HDR || off + size > image.len() {
-            break;
-        }
+    while let Some(size) = entry_size(image, off) {
         off += size;
         count += 1;
     }
     (count, off)
 }
 
-fn parse_store(image: &[u8], start: usize, vars: &mut HashMap<String, Vec<u8>>) {
-    let mut off = start;
-    while off + HDR <= image.len() && &image[off..off + 4] == SIG {
-        let size = u16::from_le_bytes([image[off + 4], image[off + 5]]) as usize;
-        if size < HDR || off + size > image.len() {
-            break;
-        }
-        let entry = &image[off..off + size];
-        let attrs = entry[9];
+/// Size of the NVAR entry at `off`, when one is there and fits.
+fn entry_size(image: &[u8], off: usize) -> Option<usize> {
+    if off + HDR > image.len() || &image[off..off + 4] != SIG {
+        return None;
+    }
+    let size = u16::from_le_bytes([image[off + 4], image[off + 5]]) as usize;
+    (size >= HDR && off + size <= image.len()).then_some(size)
+}
 
-        // Only decode valid, named entries. First occurrence wins:
-        // find_stores yields the primary store before its backup, so
-        // the live copy isn't overwritten by the backup's stale one.
-        // Data-only entries are update-chain continuations without a
-        // name; skipping them can leave a value stale on boards that
-        // use delta updates (noted as a known limit — this AMI build
-        // rewrites whole variables, so the named entry is current).
+fn parse_store(image: &[u8], start: usize, defaults: bool, out: &mut Vec<VarCopy>) {
+    let mut off = start;
+    while let Some(size) = entry_size(image, off) {
+        let attrs = image[off + 9];
         if attrs & ATTR_VALID != 0
             && attrs & ATTR_DATA_ONLY == 0
-            && let Some((name, data)) = parse_entry(entry, attrs)
+            && let Some((name, data_start)) = parse_name(&image[off..off + size], attrs)
         {
-            vars.entry(name).or_insert(data);
+            // Updates append data-only entries and link them through
+            // `next`; the chain's last entry holds the current value.
+            let (mut tail, mut tail_size, mut tail_data) = (off, size, off + data_start);
+            let mut authenticated = attrs & ATTR_AUTH_WRITE != 0;
+            for _ in 0..MAX_HOPS {
+                let next =
+                    u32::from_le_bytes([image[tail + 6], image[tail + 7], image[tail + 8], 0]);
+                if next == NO_NEXT || next == 0 {
+                    break;
+                }
+                let n = tail + next as usize;
+                let Some(n_size) = entry_size(image, n) else {
+                    break; // broken link: keep the last good entry
+                };
+                tail = n;
+                tail_size = n_size;
+                tail_data = n + HDR;
+                authenticated |= image[n + 9] & ATTR_AUTH_WRITE != 0;
+            }
+            if let Some(mut copy) = entry_data(image, tail, tail_size, tail_data) {
+                copy.name = name;
+                copy.defaults = defaults;
+                copy.authenticated |= authenticated;
+                out.push(copy);
+            }
         }
         off += size;
     }
 }
 
+/// The data range of the entry at `off`, minus its trailing extended
+/// header when it has one.
+fn entry_data(image: &[u8], off: usize, size: usize, data_start: usize) -> Option<VarCopy> {
+    let mut end = off + size;
+    let mut checksum = None;
+    let mut authenticated = false;
+    if image[off + 9] & ATTR_EXT_HEADER != 0 {
+        // Layout: ExtAttributes … [Checksum] Size(u16) at the very end.
+        let ext = u16::from_le_bytes([image[end - 2], image[end - 1]]) as usize;
+        if ext < 3 || data_start + ext > end {
+            return None;
+        }
+        let ext_attrs = image[end - ext];
+        if ext_attrs & EXT_CHECKSUM != 0 {
+            checksum = Some(end - 3);
+        }
+        authenticated = ext_attrs & (EXT_AUTH_WRITE | EXT_TIME_BASED) != 0;
+        end -= ext;
+    }
+    (data_start <= end).then(|| VarCopy {
+        name: String::new(),
+        data: data_start..end,
+        checksum,
+        defaults: false,
+        authenticated,
+    })
+}
+
+/// A head entry's name and the offset of its data within `entry`.
 /// Entry layout after the 10-byte header: [GUID(16) or guid-index(1)],
 /// then Name (ASCII or UCS-2, NUL-terminated), then data.
-fn parse_entry(entry: &[u8], attrs: u8) -> Option<(String, Vec<u8>)> {
+fn parse_name(entry: &[u8], attrs: u8) -> Option<(String, usize)> {
     let mut p = HDR;
     p += if attrs & ATTR_GUID != 0 { 16 } else { 1 };
 
@@ -207,7 +358,6 @@ fn parse_entry(entry: &[u8], attrs: u8) -> Option<(String, Vec<u8>)> {
             end + 1,
         )
     } else {
-        // UCS-2 name.
         let bytes = entry.get(p..)?;
         let mut units = Vec::new();
         let mut i = 0;
@@ -223,14 +373,10 @@ fn parse_entry(entry: &[u8], attrs: u8) -> Option<(String, Vec<u8>)> {
     };
     p += name_len;
 
-    if name.is_empty() {
+    if name.is_empty() || p > entry.len() {
         return None;
     }
-    // Data is the remainder. Extended-header entries carry a small
-    // trailer we don't parse; leave it in rather than mis-trim, since
-    // Setup values sit at the front of the blob.
-    let data = entry.get(p..)?.to_vec();
-    Some((name, data))
+    Some((name, p))
 }
 
 /// Read a little-endian value of `width` bytes at `offset` in a
@@ -243,9 +389,7 @@ pub fn read_at(data: &[u8], offset: usize, width: u8) -> Option<u64> {
     Some(u64::from_le_bytes(v))
 }
 
-// Silence unused-constant warnings for the attribute bits we match on
-// only sometimes but keep documented as a set.
-const _: u8 = ATTR_RUNTIME | ATTR_EXT_HEADER | ATTR_HW_ERROR | ATTR_AUTH_WRITE;
+const _: u8 = ATTR_RUNTIME | ATTR_HW_ERROR;
 
 #[cfg(test)]
 mod tests {
@@ -327,6 +471,104 @@ mod tests {
         ]);
         let vars = parse(&img);
         assert_eq!(vars["Setup"], vec![0x01]);
+    }
+
+    /// A data-only chain link carrying a newer value.
+    fn link(data: &[u8]) -> Vec<u8> {
+        let mut e = SIG.to_vec();
+        e.extend_from_slice(&((HDR + data.len()) as u16).to_le_bytes());
+        e.extend_from_slice(&[0xFF, 0xFF, 0xFF]);
+        e.push(ATTR_VALID | ATTR_DATA_ONLY);
+        e.extend_from_slice(data);
+        e
+    }
+
+    fn set_next(e: &mut [u8], next: usize) {
+        e[6..9].copy_from_slice(&(next as u32).to_le_bytes()[..3]);
+    }
+
+    /// The NVAR checksum invariant: data + extended header, the size
+    /// field and the attributes sum to zero.
+    fn nvar_sum(e: &[u8]) -> u8 {
+        e[4..6]
+            .iter()
+            .chain(&e[9..10])
+            .chain(&e[HDR..])
+            .fold(0u8, |a, &b| a.wrapping_add(b))
+    }
+
+    #[test]
+    fn chained_variable_reads_and_edits_its_last_link() {
+        let mut head = entry("Setup", &[0x01, 0x02], true, false);
+        let mut mid = link(&[0x03, 0x04]);
+        let tail = link(&[0x05, 0x06]);
+        let (h, m) = (head.len(), mid.len());
+        set_next(&mut head, h);
+        set_next(&mut mid, m);
+        let mut img = store(&[head, mid, tail]);
+        assert_eq!(parse(&img)["Setup"], vec![0x05, 0x06]);
+
+        let t = edit_targets(&img, "Setup");
+        assert_eq!(t.len(), 1);
+        write(&mut img, &t[0], 1, 1, 0x99).unwrap();
+        assert_eq!(parse(&img)["Setup"], vec![0x05, 0x99]);
+    }
+
+    #[test]
+    fn extended_header_is_not_data_and_its_checksum_follows_edits() {
+        let mut e = SIG.to_vec();
+        e.extend_from_slice(&[0, 0, 0xFF, 0xFF, 0xFF]);
+        e.push(ATTR_VALID | ATTR_ASCII_NAME | ATTR_GUID | ATTR_EXT_HEADER);
+        e.extend_from_slice(&[0xAA; 16]);
+        e.extend_from_slice(b"Setup\0");
+        e.extend_from_slice(&[0x10, 0x20]); // data
+        e.extend_from_slice(&[EXT_CHECKSUM, 0, 4, 0]); // ext attrs, checksum, size
+        let len = e.len() as u16;
+        e[4..6].copy_from_slice(&len.to_le_bytes());
+        let ck = e.len() - 3;
+        e[ck] = 0u8.wrapping_sub(nvar_sum(&e));
+        assert_eq!(nvar_sum(&e), 0);
+
+        let mut img = store(&[e]);
+        assert_eq!(parse(&img)["Setup"], vec![0x10, 0x20]);
+        let t = edit_targets(&img, "Setup");
+        assert!(t[0].checksum.is_some());
+        write(&mut img, &t[0], 0, 2, 0xBEEF).unwrap();
+        assert_eq!(parse(&img)["Setup"], vec![0xEF, 0xBE]);
+        let size = u16::from_le_bytes([img[4], img[5]]) as usize;
+        assert_eq!(nvar_sum(&img[..size]), 0);
+    }
+
+    #[test]
+    fn defaults_store_loses_to_live_and_is_edited_only_without_one() {
+        // AMI wraps its defaults store in a `StdDefaults` variable.
+        let defaults = entry(
+            "StdDefaults",
+            &store(&[entry("Setup", &[0x07], true, false)]),
+            true,
+            false,
+        );
+        let mut img = defaults.clone();
+        img.extend_from_slice(&store(&[entry("Setup", &[0x08], true, false)]));
+
+        assert_eq!(parse(&img)["Setup"], vec![0x08]);
+        let t = edit_targets(&img, "Setup");
+        assert_eq!(t.len(), 1);
+        assert!(!t[0].defaults);
+
+        // Defaults only (a never-booted image): edit those.
+        let t = edit_targets(&defaults, "Setup");
+        assert_eq!(t.len(), 1);
+        assert!(t[0].defaults);
+    }
+
+    #[test]
+    fn write_refuses_out_of_range_and_signed_variables() {
+        let mut img = store(&[entry("Setup", &[0x01, 0x02], true, false)]);
+        let mut c = edit_targets(&img, "Setup").remove(0);
+        assert!(write(&mut img, &c, 1, 2, 0).is_err());
+        c.authenticated = true;
+        assert!(write(&mut img, &c, 0, 1, 0).is_err());
     }
 
     // --- $VSS ---

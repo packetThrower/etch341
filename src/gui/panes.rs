@@ -81,6 +81,9 @@ pub struct PaneInputs<'a> {
     pub bios_nav_rows: Arc<Vec<(Option<String>, usize)>>,
     pub bios_search_term: &'a str,
     pub bios_search_state: &'a Entity<InputState>,
+    pub bios_edits: &'a std::collections::BTreeMap<crate::uefi::edit::EditKey, u64>,
+    pub bios_numeric_edit: Option<&'a crate::uefi::edit::EditKey>,
+    pub bios_value_input: &'a Entity<InputState>,
     pub prefs_path: Option<&'a Path>,
     /// Last-read SR1/SR2/SR3 bytes for the Status pane. `None`
     /// before the user clicks "Read"; populated by
@@ -209,6 +212,9 @@ pub fn render(
             inputs.bios_nav_rows,
             inputs.bios_search_term,
             inputs.bios_search_state,
+            inputs.bios_edits,
+            inputs.bios_numeric_edit,
+            inputs.bios_value_input,
             cx,
         )
         .into_any_element(),

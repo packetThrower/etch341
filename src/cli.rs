@@ -149,6 +149,11 @@ pub enum BiosAction {
     /// Recover firmware identity (AMI $FID project code, vendor family,
     /// platform) from the image.
     Id(BiosBootArgs),
+    /// Change Setup options and save the result as a new image: writes
+    /// each value into the variable's live NVRAM copies (fixing NVAR
+    /// checksums) and reads it back. The input file is never modified;
+    /// flash the output with `write`. `--dry-run` prints the changes.
+    Set(BiosSetArgs),
 }
 
 #[derive(Args)]
@@ -174,6 +179,22 @@ pub struct BiosSettingsArgs {
     /// scripting, or external diffing).
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Args)]
+pub struct BiosSetArgs {
+    /// BIOS image file to start from (left unchanged).
+    #[arg(short = 'i', long)]
+    pub input: std::path::PathBuf,
+    /// Where to save the modified image. Must differ from --input.
+    #[arg(short = 'o', long)]
+    pub output: std::path::PathBuf,
+    /// `NAME=VALUE` pairs. NAME is a setting label as `bios settings`
+    /// shows it, `FORM/NAME` when the label repeats, or the variable
+    /// and offset it prints (`Setup+0x053e`); VALUE is an option label
+    /// or a number (decimal or 0x hex).
+    #[arg(required = true)]
+    pub edits: Vec<String>,
 }
 
 #[derive(Args)]
@@ -917,6 +938,50 @@ pub fn dispatch(global: GlobalOpts, cmd: Command) -> Result<(), Box<dyn std::err
                 }
                 Ok(())
             }
+            BiosAction::Set(args) => {
+                let bytes = std::fs::read(&args.input)?;
+                let settings = crate::uefi::extract_settings(&bytes, None);
+                let mut edits = Vec::new();
+                for pair in &args.edits {
+                    let (name, value) = pair
+                        .split_once('=')
+                        .ok_or_else(|| format!("{pair}: expected NAME=VALUE"))?;
+                    let s = find_setting(&settings, name.trim())?;
+                    edits.push((s, crate::uefi::edit::parse_value(s, value.trim())?));
+                }
+                if std::fs::canonicalize(&args.output).ok()
+                    == std::fs::canonicalize(&args.input).ok()
+                {
+                    return Err("--output must differ from --input".into());
+                }
+                let out = crate::uefi::edit::set_settings(&bytes, &edits)?;
+                for (s, v) in &edits {
+                    println!(
+                        "{} [{}+0x{:04x}]: {} → {}",
+                        s.name,
+                        s.varstore,
+                        s.offset,
+                        crate::uefi::display_value(s),
+                        crate::uefi::display_value(&crate::uefi::with_value(s, *v))
+                    );
+                }
+                if global.dry_run {
+                    println!("[dry-run] not writing {}", args.output.display());
+                    return Ok(());
+                }
+                std::fs::write(&args.output, &out)?;
+                if std::fs::read(&args.output)? != out {
+                    return Err(
+                        format!("{} didn't read back as written", args.output.display()).into(),
+                    );
+                }
+                println!(
+                    "Saved {} ({} change(s)).",
+                    args.output.display(),
+                    edits.len()
+                );
+                Ok(())
+            }
             BiosAction::Id(args) => {
                 let id = crate::uefi::bios_id(&std::fs::read(&args.input)?);
                 if id.is_empty() {
@@ -1024,6 +1089,48 @@ fn print_ifd(ifd: &crate::ifd::Ifd, path: &std::path::Path) {
 }
 
 /// Print a settings diff grouped by menu page.
+/// Find a setting by label, or `FORM/LABEL` when the label repeats.
+/// Copies of one question shown on several pages aren't ambiguous.
+fn find_setting<'a>(
+    settings: &'a [crate::uefi::Setting],
+    name: &str,
+) -> Result<&'a crate::uefi::Setting, String> {
+    // `Setup+0x053e`, the source column `bios settings` prints.
+    if let Some((var, off)) = name.rsplit_once("+0x")
+        && let Ok(off) = u16::from_str_radix(off, 16)
+        && let Some(s) = settings
+            .iter()
+            .find(|s| s.varstore == var && s.offset == off)
+    {
+        return Ok(s);
+    }
+    let (form, label) = match name.rsplit_once('/') {
+        Some((f, l)) => (Some(f.trim()), l.trim()),
+        None => (None, name),
+    };
+    let mut hits: Vec<&crate::uefi::Setting> = settings
+        .iter()
+        .filter(|s| s.name.eq_ignore_ascii_case(label))
+        .filter(|s| form.is_none_or(|f| s.form.eq_ignore_ascii_case(f)))
+        .collect();
+    hits.sort_by_key(|s| (s.varstore.clone(), s.offset, s.width));
+    hits.dedup_by_key(|s| (s.varstore.clone(), s.offset, s.width));
+    match hits.as_slice() {
+        [s] => Ok(s),
+        [] => Err(format!(
+            "{name}: no such setting (see `bios settings --find`)"
+        )),
+        many => Err(format!(
+            "{name}: matches {} settings; name one as FORM/NAME or VARIABLE+0xOFFSET: {}",
+            many.len(),
+            many.iter()
+                .map(|s| format!("{}/{} ({}+0x{:04x})", s.form, s.name, s.varstore, s.offset))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 fn print_bios_diff(diffs: &[crate::uefi::SettingDiff], a: &std::path::Path, b: &std::path::Path) {
     println!("A: {}", a.display());
     println!("B: {}", b.display());

@@ -7,6 +7,25 @@ Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 
 ## [Unreleased]
 
+### Added
+
+- **Edit BIOS Setup settings.** In the BIOS explorer, click a value to
+  change it: a menu of choices for options and checkboxes, a text field for
+  numbers (checked against the form's range and step). Edits are saved to a
+  new image file with **Save modified image…**; the loaded file is never
+  changed, and you flash the new one from Write. The CLI twin is
+  `etch341 bios set -i in.bin -o out.bin 'Name=Value'…`. Each value is
+  written into every live NVRAM copy of its variable (AMI NVAR and EDK2
+  `$VSS`), NVAR checksums are kept valid, and the result is read back before
+  it is reported saved.
+
+### Fixed
+
+- **AMI Setup values show the current setting.** When firmware had updated a
+  variable, the explorer showed its first, stale copy instead of the latest
+  one in the NVAR chain; on the Kaby Lake test dump 24 settings read wrong.
+  AMI's built-in defaults store no longer stands in for live values either.
+
 ### Changed
 
 - **Moved to GPUI Kit 0.13.0** (gpui-pre 0.3.16), in step with the other

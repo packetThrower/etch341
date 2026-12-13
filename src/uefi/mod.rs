@@ -11,6 +11,7 @@
 // later phase; keep the walker warning-clean until then.
 #![allow(dead_code)]
 
+pub mod edit;
 pub mod fv;
 pub mod hii;
 pub mod ifr;
@@ -533,6 +534,16 @@ fn label_for(kind: ifr::QKind, options: &[(u64, String)], value: u64) -> Option<
         ifr::QKind::CheckBox => Some(if value != 0 { "Enabled" } else { "Disabled" }.into()),
         _ => None,
     }
+}
+
+/// `s` with `value` as its current value, label resolved — how a
+/// pending edit is shown.
+pub fn with_value(s: &Setting, value: u64) -> Setting {
+    let mut n = s.clone();
+    n.value = Some(value);
+    n.value_label = label_for(s.kind, &s.options, value);
+    n.changed = s.default_value.map(|d| d != value);
+    n
 }
 
 /// Human display of a setting's current value.

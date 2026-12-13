@@ -69,7 +69,7 @@ match) to the original VBIOS.
 | Settings (clock, accent, updates, …) | ✅ (`--speed`) | ✅ |
 | 4-byte addressing (>16 MB chips) | ✅ | ✅ |
 | I²C scan / read / write / verify / blank-check / erase \* | ✅ | ✅ |
-| UEFI BIOS Setup explorer (read-only) | ✅ (`bios`) | ✅ (BIOS explorer pane) |
+| UEFI BIOS Setup explorer + settings editor | ✅ (`bios`, `bios set`) | ✅ (BIOS explorer pane) |
 | Intel Flash Descriptor / region map | ✅ (`ifd`) | ✅ (BIOS explorer strip) |
 | Offline dump inspection (strings / search / diff) | ✅ | ✅ (Hex viewer) |
 
