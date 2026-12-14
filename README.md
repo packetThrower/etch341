@@ -8,6 +8,7 @@
 [![Release](https://img.shields.io/github/v/release/packetThrower/etch341?style=flat-square&logo=github&label=release&include_prereleases)](https://github.com/packetThrower/etch341/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/packetThrower/etch341/total?style=flat-square&logo=github&label=downloads)](https://github.com/packetThrower/etch341/releases)
 [![Rust](https://img.shields.io/badge/Rust-stable-CE422B?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
+[![winget](https://img.shields.io/badge/winget-packetThrower.etch341-0078D4?style=flat-square&logo=windows&logoColor=white)](https://github.com/microsoft/winget-pkgs/tree/master/manifests/p/packetThrower/etch341)
 [![License: GPL v3+](https://img.shields.io/badge/license-GPLv3%2B-blue?style=flat-square)](LICENSE)
 
 <p align="center">
@@ -206,6 +207,7 @@ fix is to bind the **WinUSB** generic driver to the device:
    scoop install etch341
    ```
 
+   Or with winget (stable releases, x64): `winget install packetThrower.etch341`.
    Or build from source: `cargo install --path .`.
 
 You only need to do steps 1–4 once per machine. If `etch341 detect`
