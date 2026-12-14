@@ -183,6 +183,7 @@ etch341 bios settings -i dump.bin --json       # machine-readable output
 etch341 bios diff -a old.bin -b new.bin        # Setup options that changed between dumps
 etch341 bios boot -i dump.bin                  # decode BootOrder + Boot#### entries
 etch341 bios id   -i dump.bin                  # vendor / project / platform identity
+etch341 bios set  -i dump.bin -o new.bin 'VT-d=Enabled' 'Setup+0x053e=12'   # change options → new image
 
 etch341 ifd -i dump.bin                        # Intel Flash Descriptor: region map + lock state
 ```
@@ -194,8 +195,14 @@ packages, and joins them against the on-chip NVRAM store (AMI `NVAR` and
 the standard EDK2 `$VSS`) for live values. `bios settings` lists options
 grouped by menu page — the label, current value, and the choices behind
 each variable byte (e.g. `VT-d — Enabled; Disabled/Enabled`); options
-the firmware may hide or lock at runtime are marked. It is **read-only**:
-there is no Setup-write path. AMI Aptio is validated end-to-end; Insyde
+the firmware may hide or lock at runtime are marked. `bios set` changes
+options and saves the result as a new image (the input is never
+modified): name a setting by its label, `PAGE/Label` when the label
+repeats, or the `Variable+0xOFFSET` that `bios settings` prints, and give
+a choice label or a number. Each value is checked against the form,
+written into every live NVRAM copy of the variable with NVAR checksums
+kept valid, and read back; flash the output with `write`. `-n` prints
+the changes without saving. AMI Aptio is validated end-to-end; Insyde
 and Phoenix images parse, but their factory values only populate from a
 live chip dump (a BIOS *update* ships blank NVRAM). `bios diff` exits 1
 when the two dumps' Setup values differ, like `diff(1)`.

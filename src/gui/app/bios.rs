@@ -3,6 +3,7 @@
 // `use crate::gui::*` pulls the parent prelude (gpui, AppView, the
 // `push_log` infra) into scope, same as the other app/ submodules.
 use crate::gui::*;
+use crate::uefi::edit::EditKey;
 
 impl AppView {
     /// Open the file picker, load a BIOS image, and parse it into
@@ -38,14 +39,14 @@ impl AppView {
                     std::fs::read(&path).map(|bytes| {
                         let model = crate::uefi::extract_model(&bytes);
                         let ifd = crate::ifd::parse(&bytes);
-                        (path, model, ifd)
+                        (path, model, ifd, bytes)
                     })
                 })
                 .await;
 
             weak.update(cx, |this, cx| {
                 match parsed {
-                    Ok((path, model, ifd)) => {
+                    Ok((path, model, ifd, bytes)) => {
                         this.push_log(format!(
                             "Parsed BIOS image: {} ({} Setup settings, {} menu pages)",
                             path.display(),
@@ -57,6 +58,9 @@ impl AppView {
                             let _ = this.prefs.save();
                         }
                         this.bios_input_path = Some(path);
+                        this.bios_image = Some(Arc::new(bytes));
+                        this.bios_edits.clear();
+                        this.bios_numeric_edit = None;
                         this.bios_settings = Some(Arc::new(model.settings));
                         this.bios_tree = Some(Arc::new(model.tree));
                         this.bios_boot = Some(Arc::new(model.boot));
@@ -219,6 +223,152 @@ impl AppView {
                         path.display()
                     )),
                     Err(e) => this.push_log(format!("BIOS export failed: {e}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Queue `value` for the setting at `key`; setting it back to the
+    /// image's own value drops the edit.
+    pub fn set_bios_edit(&mut self, key: EditKey, value: u64, cx: &mut Context<Self>) {
+        let original = self.bios_setting(&key).and_then(|s| s.value);
+        if original == Some(value) {
+            self.bios_edits.remove(&key);
+        } else {
+            self.bios_edits.insert(key, value);
+        }
+        cx.notify();
+    }
+
+    pub fn discard_bios_edits(&mut self, cx: &mut Context<Self>) {
+        self.bios_edits.clear();
+        self.bios_numeric_edit = None;
+        cx.notify();
+    }
+
+    fn bios_setting(&self, key: &EditKey) -> Option<&crate::uefi::Setting> {
+        self.bios_settings
+            .as_ref()?
+            .iter()
+            .find(|s| crate::uefi::edit::key(s) == *key)
+    }
+
+    /// Turn a numeric setting's value cell into the text field, holding
+    /// its current (or pending) value.
+    pub fn begin_numeric_edit(
+        &mut self,
+        key: EditKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .bios_edits
+            .get(&key)
+            .copied()
+            .or_else(|| self.bios_setting(&key).and_then(|s| s.value))
+            .unwrap_or(0);
+        self.bios_value_input.update(cx, |state, cx| {
+            state.set_value(current.to_string(), window, cx);
+            state.focus(window, cx);
+        });
+        self.bios_numeric_edit = Some(key);
+        cx.notify();
+    }
+
+    /// Enter in the numeric field: queue the typed value if the form
+    /// allows it, otherwise log why and keep the field open.
+    pub fn commit_numeric_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.bios_numeric_edit.clone() else {
+            return;
+        };
+        let Some(s) = self.bios_setting(&key).cloned() else {
+            return;
+        };
+        let text = self.bios_value_input.read(cx).value().trim().to_string();
+        match crate::uefi::edit::parse_value(&s, &text)
+            .and_then(|v| crate::uefi::edit::validate(&s, v).map(|()| v))
+        {
+            Ok(v) => {
+                self.bios_numeric_edit = None;
+                self.set_bios_edit(key, v, cx);
+            }
+            Err(e) => {
+                let range = s
+                    .range
+                    .map(|(min, max, step)| format!(" (range {min}–{max}, step {step})"))
+                    .unwrap_or_default();
+                self.push_log(format!("{e}{range}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Save the loaded image with the pending edits as a new file. The
+    /// loaded file is never written; the new one is read back before
+    /// it's reported saved, and flashed from the Write pane like any
+    /// other image.
+    pub fn save_bios_image(&mut self, cx: &mut Context<Self>) {
+        let Some(image) = self.bios_image.clone() else {
+            return;
+        };
+        let edits: Vec<(crate::uefi::Setting, u64)> = self
+            .bios_edits
+            .iter()
+            .filter_map(|(k, v)| Some((self.bios_setting(k)?.clone(), *v)))
+            .collect();
+        if edits.is_empty() {
+            return;
+        }
+        let input = self.bios_input_path.clone();
+        let default_name = input
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| format!("{}-edited.bin", s.to_string_lossy()))
+            .unwrap_or_else(|| "bios-edited.bin".to_string());
+        let start_dir = self.prefs.dialog_dir();
+        cx.spawn(async move |weak, cx| {
+            let mut dialog = rfd::AsyncFileDialog::new().set_file_name(default_name);
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(handle) = dialog.save_file().await else {
+                return;
+            };
+            let path = handle.path().to_path_buf();
+            let n = edits.len();
+            let result = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move {
+                        if input.as_ref().and_then(|p| std::fs::canonicalize(p).ok())
+                            == std::fs::canonicalize(&path).ok()
+                        {
+                            return Err("pick a new file — the loaded image is never overwritten"
+                                .to_string());
+                        }
+                        let refs: Vec<(&crate::uefi::Setting, u64)> =
+                            edits.iter().map(|(s, v)| (s, *v)).collect();
+                        let out = crate::uefi::edit::set_settings(&image, &refs)?;
+                        std::fs::write(&path, &out).map_err(|e| e.to_string())?;
+                        match std::fs::read(&path) {
+                            Ok(back) if back == out => Ok(()),
+                            Ok(_) => Err("the saved file didn't read back as written".to_string()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                })
+                .await;
+            weak.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.push_log(format!(
+                        "Saved modified BIOS image ({n} change(s)) → {}. Flash it from the \
+                         Write pane.",
+                        path.display()
+                    )),
+                    Err(e) => this.push_log(format!("BIOS save failed: {e}")),
                 }
                 cx.notify();
             })

@@ -803,6 +803,13 @@ pub struct AppView {
     pub bios_nav_rows: Arc<Vec<(Option<String>, usize)>>,
     pub bios_search_term: String,
     pub bios_search_state: Entity<InputState>,
+    /// The loaded image's bytes, so a save edits exactly what was parsed.
+    pub bios_image: Option<Arc<Vec<u8>>>,
+    /// Pending Setup edits: new value by variable bytes.
+    pub bios_edits: std::collections::BTreeMap<crate::uefi::edit::EditKey, u64>,
+    /// The numeric setting whose value cell is the text field, if any.
+    pub bios_numeric_edit: Option<crate::uefi::edit::EditKey>,
+    pub bios_value_input: Entity<InputState>,
     /// Dropdown state for picking the I²C chip (24Cxx). I²C has no
     /// JEDEC auto-detect, so every I²C read/write/verify/erase/blank
     /// op resolves the chip from this selection. Shared across all the
@@ -874,6 +881,22 @@ impl AppView {
                     this.bios_search_term = state.read(cx).value().to_string();
                     cx.notify();
                 }
+            },
+        );
+
+        // Numeric BIOS settings are typed into this one shared field,
+        // shown in the value cell of the setting being edited.
+        let bios_value_input = cx.new(|cx| InputState::new(window, cx));
+        let bios_value_sub = cx.subscribe_in(
+            &bios_value_input,
+            window,
+            |this: &mut AppView, _, event: &InputEvent, _, cx| match event {
+                InputEvent::PressEnter { .. } => this.commit_numeric_edit(cx),
+                InputEvent::Blur => {
+                    this.bios_numeric_edit = None;
+                    cx.notify();
+                }
+                _ => {}
             },
         );
 
@@ -984,8 +1007,12 @@ impl AppView {
             bios_nav_rows: Arc::new(Vec::new()),
             bios_search_term: String::new(),
             bios_search_state,
+            bios_image: None,
+            bios_edits: Default::default(),
+            bios_numeric_edit: None,
+            bios_value_input,
             i2c_chip_select,
-            _subscriptions: vec![sub, bios_sub, nav_sub, i2c_chip_sub],
+            _subscriptions: vec![sub, bios_sub, bios_value_sub, nav_sub, i2c_chip_sub],
             progress: Arc::new(SharedProgress::default()),
             prefs: Prefs::load(),
             focus_handle: cx.focus_handle(),
@@ -1640,6 +1667,9 @@ impl Render for AppView {
                                     bios_nav_rows: self.bios_nav_rows.clone(),
                                     bios_search_term: self.bios_search_term.as_str(),
                                     bios_search_state: &self.bios_search_state,
+                                    bios_edits: &self.bios_edits,
+                                    bios_numeric_edit: self.bios_numeric_edit.as_ref(),
+                                    bios_value_input: &self.bios_value_input,
                                     prefs_path: prefs_path_buf.as_deref(),
                                     status_regs: self.status_regs,
                                     otp_regs: self.otp_regs.as_deref(),

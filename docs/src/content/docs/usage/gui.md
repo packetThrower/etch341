@@ -241,7 +241,15 @@ decompresses the section trees, and parses the IFR forms + HII strings.
   GbE) — offsets, sizes, and a 🔒 / ⚠ lock badge on the Descriptor and
   ME regions. This is the GUI form of [`etch341 ifd`](/etch341/usage/cli/#firmware-inspection-uefi--ifd).
 
-It's **read-only** — there's no Setup-write path. AMI Aptio images
+- **Click a value to change it**: options and checkboxes open a menu of
+  choices, numbers open a text field (Enter to set; the form's range and
+  step are enforced). Edited values turn blue, with the original in the
+  hover. **Save modified image…** writes a *new* file — the loaded image
+  is never changed — and **Discard** drops the edits. Flash the saved
+  image from **Write** as usual. This is the GUI form of
+  [`etch341 bios set`](/etch341/usage/cli/#firmware-inspection-uefi--ifd).
+
+AMI Aptio images
 resolve fully; Insyde/Phoenix images parse, but factory values only
 show up from a live chip dump (a BIOS *update* ships blank NVRAM, so
 values read as `not set`).
