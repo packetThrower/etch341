@@ -383,10 +383,9 @@ functionality.
       MSI both trigger SmartScreen warnings on first run on a
       fresh machine. A real cert removes that. ~$300/yr+; same
       add-as-secrets workflow change.
-- [ ] **winget manifest submission** — once the MSI is shipping
-      reliably, submit to `microsoft/winget-pkgs` so
-      `winget install packetThrower.etch341` works. Needs the
-      ARP properties already set in `main.wxs`.
+- [x] **winget manifest submission** — DONE. microsoft/winget-pkgs#464376
+      merged 2026-12-14 (0.8.1, x64 MSI); `after_release.yml`
+      submits each stable tag.
 
 ---
 

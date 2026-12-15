@@ -164,7 +164,7 @@ SHA-256  : <span class="t-dim">‹64 hex digits — keep it›</span>
 					{ os: 'mac', cmds: ['brew tap packetThrower/tap', 'brew trust packetThrower/tap', 'brew install --cask etch341'], note: 'Or download the <code>.dmg</code> for Apple silicon or Intel from the release page. No driver setup needed.' },
 					{
 						os: 'win',
-						cmds: ['scoop bucket add packetThrower https://github.com/packetThrower/scoop-bucket', 'scoop install etch341'],
+						cmds: ['scoop bucket add packetThrower https://github.com/packetThrower/scoop-bucket', 'scoop install etch341', 'winget install packetThrower.etch341'],
 						note: 'Bind the CH341A to WinUSB once with Zadig first. Setup <code>.exe</code> and <code>.msi</code> for x64 and arm64 on the release page.',
 					},
 					{

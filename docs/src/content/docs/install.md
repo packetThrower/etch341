@@ -64,7 +64,8 @@ way etch341 sees `DeviceNotFound`.
    ```
 
    `scoop update` picks up new releases on the bucket's 6-hour
-   bump cron — no clicking through installers. If you'd rather
+   bump cron — no clicking through installers. On x64, winget
+   carries stable releases too: `winget install packetThrower.etch341`. If you'd rather
    click, download `etch341-<ver>-amd64-windows-setup.exe` (or
    `-arm64-windows-setup.exe`) from the Releases page and run
    it. Stable tags also ship a proper `.msi`
